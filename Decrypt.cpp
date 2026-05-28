@@ -55,6 +55,7 @@
 #include <aidl/android/security/apc/BnConfirmationCallback.h>
 #include <aidl/android/system/keystore2/IKeystoreService.h>
 #include <aidl/android/system/keystore2/ResponseCode.h>
+#include <aidl/android/hardware/gatekeeper/IGatekeeper.h>
 #include <android/hardware/gatekeeper/1.0/IGatekeeper.h>
 
 #include <binder/IServiceManager.h>
@@ -88,6 +89,7 @@ extern "C" {
 namespace apc = ::aidl::android::security::apc;
 namespace keymint = ::aidl::android::hardware::security::keymint;
 namespace ks2 = ::aidl::android::system::keystore2;
+namespace aidl_gk = ::aidl::android::hardware::gatekeeper;
 
 using ::aidl::android::hardware::security::keymint::HardwareAuthenticatorType;
 using ::aidl::android::hardware::security::keymint::HardwareAuthToken;
@@ -749,63 +751,49 @@ bool Decrypt_User_Synth_Pass(const userid_t user_id, const std::string& Password
 		memcpy((void*)&application_id[0], (void*)&password_token[0], PASSWORD_TOKEN_SIZE);
 		memcpy((void*)&application_id[PASSWORD_TOKEN_SIZE], secdiscardable, SHA512_DIGEST_LENGTH);
 		if (Password != "!") {
-			int ret = -1;
-			bool request_reenroll = false;
-			android::sp<android::hardware::gatekeeper::V1_0::IGatekeeper> gk_device;
-			gk_device = ::android::hardware::gatekeeper::V1_0::IGatekeeper::getService();
-			if (gk_device == nullptr) {
-				printf("failed to get gatekeeper service\n");
-				return Free_Return(retval, weaver_key, &pwd);
-			}
 			if (pwd.handle_len <= 0) {
 				printf("no password handle supplied\n");
 				return Free_Return(retval, weaver_key, &pwd);
 			}
-			android::hardware::hidl_vec<uint8_t> pwd_handle_hidl;
-			pwd_handle_hidl.setToExternal(const_cast<uint8_t *>((const uint8_t *)pwd.password_handle), pwd.handle_len);
 			void* gk_pwd_token = PersonalizedHashBinary(PERSONALIZATION_USER_GK_AUTH, (char*)&password_token[0], PASSWORD_TOKEN_SIZE);
 			if (!gk_pwd_token) {
 				printf("malloc error getting gatekeeper_key\n");
 				return Free_Return(retval, weaver_key, &pwd);
 			}
-			android::hardware::hidl_vec<uint8_t> gk_pwd_token_hidl;
-			GKResponse gkResponse;
-			gk_pwd_token_hidl.setToExternal(const_cast<uint8_t *>((const uint8_t *)gk_pwd_token), SHA512_DIGEST_LENGTH);
-			android::hardware::Return<void> hwRet =
-				gk_device->verify(fakeUid(user_id), 0 /* challenge */,
-								  pwd_handle_hidl,
-								  gk_pwd_token_hidl,
-								  [&gkResponse]
-									// []
-									(const android::hardware::gatekeeper::V1_0::GatekeeperResponse &rsp) {
-										// ret = static_cast<int>(rsp.code); // propagate errors
-										if (rsp.code >= android::hardware::gatekeeper::V1_0::GatekeeperStatusCode::STATUS_OK) {
-											gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
-											const hw_auth_token_t* hwAuthToken =
-												reinterpret_cast<const hw_auth_token_t*>(gkResponse.payload().data());
-											HardwareAuthToken authToken;
-											authToken.timestamp.milliSeconds = betoh64(hwAuthToken->timestamp);
-											authToken.challenge = hwAuthToken->challenge;
-											authToken.userId = hwAuthToken->user_id;
-											authToken.authenticatorId = hwAuthToken->authenticator_id;
-											authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
-													betoh32(hwAuthToken->authenticator_type));
-											authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
-											AIBinder* authzAIBinder = AServiceManager_getService("android.security.authorization");
-											::ndk::SpAIBinder binder(authzAIBinder);
-											auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
-											if (service == NULL) {
-												printf("error: could not connect to keystore service\n");
-												ALOGE("error: could not connect to keystore service\n");
-											}
-											auto binder_result = service->addAuthToken(authToken);
-										}
-									}
-								 );
+			// Verify the synthetic password against the AIDL gatekeeper (IGatekeeper/default).
+			// This device ships a TZ backed AIDL gatekeeper (gatekeeper-service-qti); the
+			// stock HIDL gatekeeper path is not used in recovery.
+			ndk::SpAIBinder gkBinder(AServiceManager_getService("android.hardware.gatekeeper.IGatekeeper/default"));
+			std::shared_ptr<aidl_gk::IGatekeeper> gk_device = aidl_gk::IGatekeeper::fromBinder(gkBinder);
+			if (gk_device == nullptr) {
+				printf("failed to get gatekeeper service\n");
+				free(gk_pwd_token);
+				return Free_Return(retval, weaver_key, &pwd);
+			}
+			std::vector<uint8_t> pwd_handle((const uint8_t *)pwd.password_handle,
+											(const uint8_t *)pwd.password_handle + pwd.handle_len);
+			std::vector<uint8_t> gk_pwd((const uint8_t *)gk_pwd_token,
+										(const uint8_t *)gk_pwd_token + SHA512_DIGEST_LENGTH);
+			aidl_gk::GatekeeperVerifyResponse gkVerify;
+			ndk::ScopedAStatus gkStatus =
+				gk_device->verify(fakeUid(user_id), 0 /* challenge */, pwd_handle, gk_pwd, &gkVerify);
 			free(gk_pwd_token);
-			if (!hwRet.isOk()) {
+			if (!gkStatus.isOk()) {
 				printf("gatekeeper verification failed\n");
 				return Free_Return(retval, weaver_key, &pwd);
+			}
+			if (gkVerify.statusCode >= aidl_gk::IGatekeeper::STATUS_OK) {
+				AIBinder* authzAIBinder = AServiceManager_getService("android.security.authorization");
+				::ndk::SpAIBinder authzBinder(authzAIBinder);
+				auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(authzBinder);
+				if (service == NULL) {
+					printf("error: could not connect to keystore service\n");
+					ALOGE("error: could not connect to keystore service\n");
+				} else {
+					service->addAuthToken(gkVerify.hardwareAuthToken);
+				}
+			} else {
+				printf("gatekeeper verify returned status %d\n", gkVerify.statusCode);
 			}
 		}
 	}
